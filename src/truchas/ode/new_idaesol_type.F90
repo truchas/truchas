@@ -1,7 +1,7 @@
 !!
 !! IDAESOL_TYPE
 !!
-!! A solver for index-1 DAE in implicit form using the BDF2 method.
+!! A solver for index-1 DAE in implicit form using backward Euler or BDF2.
 !!
 !! This F2008 version is adapted from much earlier F95 and F77 implementations
 !! and was obtained from http://sourceforge.net/projects/calliope.mfeproject.p/
@@ -39,7 +39,7 @@ module new_idaesol_type
   use,intrinsic :: iso_fortran_env, only: r8 => real64
   use new_state_history_type
   use new_nka_type
-  use safestep_type
+  ! use safestep_type ! Previous backward Euler safe-step strategy.
   use vector_class
   implicit none
   private
@@ -58,7 +58,7 @@ module new_idaesol_type
     type(nka), allocatable :: nka   ! nonlinear Krylov accelerator
     type(state_history) :: uhist    ! solution history structure
     logical :: use_backward_euler
-    type(safestep) :: safe_dt
+    ! type(safestep) :: safe_dt
 
     !! Persistent temporary workspace
     class(vector), allocatable :: u, u0, up
@@ -250,7 +250,7 @@ contains
     !! We need to maintain 3 solution vectors for quadratic extrapolation.
     call this%uhist%init(3, this%u)
 
-    call this%safe_dt%init
+    ! call this%safe_dt%init
 
   end subroutine init
 
@@ -442,8 +442,8 @@ contains
     if (this%use_backward_euler) then
       etah = h
       t0 = tlast
-      call this%uhist%interp_state(t0, this%u0, order=1)
-      call this%up%copy(this%u0)
+      call this%uhist%interp_state(t0, this%u0, order=0)
+      call this%uhist%interp_state(t, this%up, order=1)
     else if (this%uhist%depth() == 2) then ! trapezoid method
       if (this%verbose) write(this%unit,fmt=1) this%seq+1, tlast, h
       etah = 0.5_r8 * h
@@ -492,7 +492,7 @@ contains
       if (errc == 0) exit BCE ! the BCE step was successful.
 
       if (fresh_pc) then ! preconditioner was fresh; cut h and return error condition.
-        call this%safe_dt%register_failed(etah, t)
+        ! call this%safe_dt%register_failed(etah, t)
         this%failed_bce = this%failed_bce + 1
         hnext = 0.5_r8 * h
         this%freeze_count = 1
@@ -506,9 +506,12 @@ contains
 
     end do BCE
 
-    predictor_error = (this%seq >= 3)
+    !! Wait for enough accepted states to estimate the predictor error without
+    !! relying on the supplied initial derivative.
+    predictor_error = (this%seq >= merge(2, 3, this%use_backward_euler))
 
-    if (predictor_error .and. .not.this%use_backward_euler) then
+    ! if (predictor_error .and. .not.this%use_backward_euler) then ! Safe-step strategy.
+    if (predictor_error) then
 
       !! Predictor error control.
       !du = u - up
@@ -531,7 +534,11 @@ contains
       !! size history, but don't change the step size by too great a factor.
       dt(1) = h
       dt(2:) = h + this%uhist%time_deltas()
-      call select_step_size(dt, perr, hnext)
+      if (this%use_backward_euler) then
+        call select_step_size(1, dt(:2), perr, hnext)
+      else
+        call select_step_size(2, dt, perr, hnext)
+      end if
       hnext = max(RMIN*h, min(RMAX*h, hnext))
       if (this%freeze_count /= 0) hnext = min(h, hnext)
 
@@ -540,7 +547,7 @@ contains
       if (this%verbose) write(this%unit,fmt=6)
       hnext = h
       errc = 0
-      if (this%use_backward_euler) hnext = min(RMAX*h, this%safe_dt%stepsize(t))
+      ! if (this%use_backward_euler) hnext = min(RMAX*h, this%safe_dt%stepsize(t))
 
     end if
 
@@ -558,29 +565,36 @@ contains
  !!  SELECT_STEP_SIZE -- Choose a new time step.
  !!
 
-  subroutine select_step_size(dt, perr, h)
+  subroutine select_step_size(order, dt, perr, h)
 
+    integer,  intent(in)  :: order
     real(r8), intent(in)  :: dt(:), perr
     real(r8), intent(out) :: h
 
     real(r8), parameter :: tol = 0.001_r8
     real(r8) :: a, dh, phi, dphi
 
-    ASSERT( size(dt) == 3 )
+    ASSERT(size(dt) >= order+1)
 
-    a = 0.5_r8*dt(1)*dt(2)*dt(3)/max(perr,0.001_r8)
-    h = dt(1)
+    select case (order)
+    case (1) ! Backward Euler: solve h*(h + dt(1)) = a.
+      h = 0.5_r8*(sqrt(dt(1)**2 + (2/max(perr,0.001_r8))*dt(1)*dt(2)) - dt(1))
 
-    do ! until converged -- DANGEROUS!
+    case (2) ! BDF2
+      a = 0.5_r8*dt(1)*dt(2)*dt(3)/max(perr,0.001_r8)
+      h = dt(1)
+      do ! until converged -- DANGEROUS!
+        phi  = h*(h + dt(1))*(h + dt(2)) - a
+        dphi = (2.0_r8*h + dt(1))*(h + dt(2)) + h*(h + dt(1))
 
-      phi  = h*(h + dt(1))*(h + dt(2)) - a
-      dphi = (2.0_r8*h + dt(1))*(h + dt(2)) + h*(h + dt(1))
+        dh = phi / dphi
+        h = h - dh
+        if (abs(dh) / h < tol) exit
+      end do
 
-      dh = phi / dphi
-      h = h - dh
-      if (abs(dh) / h < tol) exit
-
-    end do
+    case default
+      INSIST(.false.)
+    end select
 
   end subroutine select_step_size
 
