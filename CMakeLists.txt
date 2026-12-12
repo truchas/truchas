@@ -141,7 +141,7 @@ if(NOT EXODUS_FOUND)
   message(FATAL_ERROR "Could NOT find a suitable Exodus installation")
 endif()
 
-# Petaca library and its dependency libyajl
+# Petaca library
 find_package(PETACA)
 if(NOT PETACA_FOUND)
   message(FATAL_ERROR "Could NOT find a suitable Petaca installation")

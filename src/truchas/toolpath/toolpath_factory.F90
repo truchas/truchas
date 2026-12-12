@@ -4,7 +4,7 @@
 !! This module provides a procedure for instantiating a new TOOLPATH object.
 !!
 !! Neil N. Carlson <nnc@lanl.gov>
-!! November 2016
+!! November 2016; revised December 2026 to use new fYAJL parser.
 !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !!
@@ -61,33 +61,13 @@
 !!    Except for the integer flag numbers, real numeric values may be integer
 !!    or floating point numbers; i.e., 1 is an acceptable alternative to 1.0
 !!
-!! IMPLEMENTATION NOTES
-!!
-!!  The choice to use JSON for the path commands was made to leverage existing
-!!  JSON parsing capabilities.  One alternative is to parse the JSON text into
-!!  an internal data structure (using json.F90) and then parse it for the path
-!!  commands.  That was shaping up to be really messy and clumsy code.  The
-!!  alternative approach taken here is to customize the YAJL parsing of the
-!!  JSON stream by implementing versions of its call-back functions that
-!!  directly implement the path command language (a subset of JSON).  This has
-!!  the benefit of being able to validate the input as it is being parsed, and
-!!  in the event of an error, being able to point (literally) to its location
-!!  in the input.
-!!
-!!  The implementation of the yajl call-backs for the current path command
-!!  language is adequate.  But it appears it will quickly become unwieldy
-!!  as more commands are added.  In that event, a promising solution is to
-!!  push/pop different sets of call-back functions to the parser that handle
-!!  specific path commands.  This was briefly investigated but deemed not yet
-!!  needed.
-!!
 
 module toolpath_factory
 
   use toolpath_type
   use parameter_list_type
-  use yajl_fort
-  use,intrinsic :: iso_fortran_env, only: r8 => real64
+  use fyajl_parser_type
+  use,intrinsic :: iso_fortran_env, only: r8 => real64, int64
   implicit none
   private
 
@@ -95,7 +75,6 @@ module toolpath_factory
 
   type, extends(fyajl_callbacks) :: path_builder
     type(toolpath), allocatable :: path
-    character(:), allocatable :: errmsg
     integer :: state, flags
     real(r8) :: tsf, csf
     real(r8) :: t, r(3)
@@ -103,13 +82,13 @@ module toolpath_factory
   contains
     procedure :: init
     !! Deferred callback functions from the abstract base type
-    procedure :: start_map
-    procedure :: end_map
-    procedure :: map_key
+    procedure :: start_object
+    procedure :: end_object
+    procedure :: member_name
     procedure :: null_value
     procedure :: logical_value
     procedure :: integer_value
-    procedure :: double_value
+    procedure :: real_value
     procedure :: string_value
     procedure :: start_array
     procedure :: end_array
@@ -128,8 +107,6 @@ contains
 
   subroutine alloc_toolpath(path, params, stat, errmsg)
 
-    use,intrinsic :: iso_c_binding, only: c_loc, c_f_pointer
-    use,intrinsic :: iso_fortran_env, only: iostat_end
     use string_utilities, only: i_to_c
 
     type(toolpath), allocatable, intent(out) :: path
@@ -139,40 +116,24 @@ contains
 
     type(path_builder), target :: builder
     type(fyajl_parser), target :: parser
-    type(fyajl_status) :: yajl_stat
-    character, pointer :: buffer(:)
     character(:), allocatable, target :: string
-    integer :: lun, ios, last_pos, curr_pos, buflen
+    integer :: lun, ios, fyajl_stat
 
     stat = 0
 
     call builder%init(params)
-    call parser%init(builder)
 
     if (params%is_parameter('command-string')) then ! parse string
-
+      call parser%init(builder)
       call params%get('command-string', string)
-      call c_f_pointer(c_loc(string(1:1)), buffer, shape=[len(string)]) ! possibly dicey
-      call parser%parse(buffer, yajl_stat)
-      if (yajl_stat /= FYAJL_STATUS_OK) then
-        errmsg = fyajl_get_error(parser, .true., buffer)
-        if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
+      call parser%parse_string(string, fyajl_stat)
+      if (fyajl_stat /= FYAJL_STATUS_OK) then
+        errmsg = parser%get_error()
         stat = 1
         return
-      end if
-
-      call parser%complete_parse(yajl_stat)
-      if (yajl_stat /= FYAJL_STATUS_OK) then
-        errmsg = fyajl_get_error(parser, .false., buffer)
-        if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
-        stat = 1
-        return
-      else
-        call move_alloc(builder%path, path)
       end if
 
     else  ! parse file
-
       call params%get('command-file', string)
       open(newunit=lun,file=string,action='read',access='stream',form='unformatted',iostat=ios)
       if (ios /= 0) then
@@ -180,49 +141,22 @@ contains
         stat = -1
         return
       end if
-      call parser%set_option(FYAJL_ALLOW_COMMENTS)
-      allocate(buffer(1000))
-      inquire(lun,pos=last_pos)  ! starting position in stream
-      do
-        !! Fill buffer a character at a time
-        do buflen = 1, size(buffer)
-          read(lun,iostat=ios) buffer(buflen)
-          if (ios /= 0) exit
-        end do
-        if (ios /= 0 .and. ios /= iostat_end) then
-          errmsg = 'read error: iostat=' // i_to_c(ios)
-          stat = -1
-          exit
-        end if
-
-        inquire(lun,pos=curr_pos)
-        buflen = curr_pos - last_pos
-        last_pos = curr_pos
-        if (buflen > 0) then
-          call parser%parse(buffer(:buflen), yajl_stat)
-          if (yajl_stat /= FYAJL_STATUS_OK) then
-            errmsg = fyajl_get_error(parser, .true., buffer(:buflen))
-            if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
-            stat = 1
-            exit
-          end if
-        end if
-
-        if (ios == iostat_end) then
-          call parser%complete_parse(yajl_stat)
-          if (yajl_stat /= FYAJL_STATUS_OK) then
-            errmsg = fyajl_get_error(parser, .false., buffer(:buflen))
-            if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
-            stat = 1
-          else
-            call move_alloc(builder%path, path)
-          end if
-          exit
-        end if
-      end do
-      deallocate(buffer)
-
+      call parser%init(builder, FYAJL_ALLOW_COMMENTS, fyajl_stat)
+      if (fyajl_stat /= FYAJL_STATUS_OK) then
+        errmsg = parser%get_error()
+        stat = -1
+        return
+      end if
+      call parser%parse_unit(lun, fyajl_stat)
+      close(lun)
+      if (fyajl_stat /= FYAJL_STATUS_OK) then
+        errmsg = parser%get_error()
+        stat = 1
+        return
+      end if
     end if
+
+    call move_alloc(builder%path, path)
 
   end subroutine alloc_toolpath
 
@@ -250,40 +184,36 @@ contains
 
   end subroutine init
 
-!!!! YAJL_FORT PARSER CALLBACK FUNCTIONS !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!!! FYAJL PARSER CALLBACK FUNCTIONS !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  integer function start_array(this) result(status)
-    class(path_builder) :: this
+  subroutine start_array(this, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
     select case (this%state)
     case (STATE_INIT)
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_COMMAND)
       this%state = STATE_ACTION
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DR)
       this%state = STATE_DX
-      status = FYAJL_CONTINUE_PARSING
     case default
-      this%errmsg = 'invalid syntax: array not expected here'
-      status = FYAJL_TERMINATE_PARSING
+      message = 'array not expected here'
     end select
-  end function start_array
+  end subroutine start_array
 
-  integer function end_array(this) result(status)
+  subroutine end_array(this, message)
     use xyz_motion_class
     use dwell_xyz_motion_type
     use linear_xyz_motion_type
-    class(path_builder) :: this
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
     class(xyz_motion), allocatable :: move
     select case (this%state)
     case (STATE_COMMAND)
       call this%path%append_path_segment(new_final_segment(this%t, this%r, this%flags))
       this%state = STATE_DONE
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_SETFLAG2, STATE_CLRFLAG2)
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DWELL_DONE)
 #ifdef NO_2008_LHS_POLY_REALLOC
       allocate(move, source=dwell_xyz_motion(this%r, t0=this%t, dt=this%dt))
@@ -293,10 +223,8 @@ contains
       this%t = move%final_time(); this%r = move%final_coord()
       call this%path%append_path_segment(new_path_segment(move, this%flags))
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DR_DONE)
       this%state = STATE_SPEED
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_ACCEL)
 #ifdef NO_2008_LHS_POLY_REALLOC
       allocate(move, source=linear_xyz_motion(this%t, this%r, this%dr, this%speed))
@@ -306,7 +234,6 @@ contains
       this%t = move%final_time(); this%r = move%final_coord()
       call this%path%append_path_segment(new_path_segment(move, this%flags))
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DECEL)
 #ifdef NO_2008_LHS_POLY_REALLOC
       allocate(move, source=linear_xyz_motion(this%t, this%r, this%dr, this%speed, this%accel))
@@ -316,7 +243,6 @@ contains
       this%t = move%final_time(); this%r = move%final_coord()
       call this%path%append_path_segment(new_path_segment(move, this%flags))
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_MOVEREL_DONE)
 #ifdef NO_2008_LHS_POLY_REALLOC
       allocate(move, source=linear_xyz_motion(this%t, this%r, this%dr, this%speed, this%accel, this%decel))
@@ -326,207 +252,174 @@ contains
       this%t = move%final_time(); this%r = move%final_coord()
       call this%path%append_path_segment(new_path_segment(move, this%flags))
       this%state = STATE_COMMAND
-      status = FYAJL_CONTINUE_PARSING
     case default
-      this%errmsg = 'invalid syntax: premature end to array'
-      status = FYAJL_TERMINATE_PARSING
+      message = 'premature end to array'
     end select
-  end function end_array
+  end subroutine end_array
 
-  integer function integer_value(this, value) result(status)
-    class(path_builder) :: this
-    integer(fyajl_integer_kind), intent(in) :: value
+  subroutine integer_value(this, value, message)
+    class(path_builder), intent(inout) :: this
+    integer(int64), intent(in) :: value
+    character(:), allocatable, intent(out) :: message
     select case (this%state)
     case (STATE_SETFLAG1,STATE_SETFLAG2)
       if (value >= 0 .and. value < bit_size(this%flags)) then
         this%flags = ibset(this%flags,pos=value)
         this%state = STATE_SETFLAG2
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'invalid flag number'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'invalid flag number'
       end if
     case (STATE_CLRFLAG1,STATE_CLRFLAG2)
       if (value >= 0 .and. value < bit_size(this%flags)) then
         this%flags = ibclr(this%flags,pos=value)
         this%state = STATE_CLRFLAG2
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'invalid flag number'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'invalid flag number'
       end if
     case (STATE_DWELL_DT)
       if (value > 0) then
         this%dt = this%tsf * value
         this%state = STATE_DWELL_DONE
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_DX)
       this%dr(1) = this%csf * value
       this%state = STATE_DY
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DY)
       this%dr(2) = this%csf * value
       this%state = STATE_DZ
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DZ)
       this%dr(3) = this%csf * value
       this%state = STATE_DR_DONE
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_SPEED)
       if (value > 0) then
         this%speed = (this%csf/this%tsf) * value
         this%state = STATE_ACCEL
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_ACCEL)
       if (value > 0) then
         this%accel = (this%csf/this%tsf**2) * value
         this%state = STATE_DECEL
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_DECEL)
       if (value > 0) then
         this%decel = (this%csf/this%tsf**2) * value
         this%state = STATE_MOVEREL_DONE
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case default
-      this%errmsg = 'invalid syntax: number not expected here'
-      status = FYAJL_TERMINATE_PARSING
+      message = 'number not expected here'
     end select
-  end function integer_value
+  end subroutine integer_value
 
-  integer function double_value(this, value) result(status)
-    class(path_builder) :: this
-    real(fyajl_real_kind), intent(in) :: value
+  subroutine real_value(this, value, message)
+    class(path_builder), intent(inout) :: this
+    real(r8), intent(in) :: value
+    character(:), allocatable, intent(out) :: message
     select case (this%state)
     case (STATE_DWELL_DT)
       if (value > 0) then
         this%dt = this%tsf * value
         this%state = STATE_DWELL_DONE
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_DX)
       this%dr(1) = this%csf * value
       this%state = STATE_DY
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DY)
       this%dr(2) = this%csf * value
       this%state = STATE_DZ
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_DZ)
       this%dr(3) = this%csf * value
       this%state = STATE_DR_DONE
-      status = FYAJL_CONTINUE_PARSING
     case (STATE_SPEED)
       if (value > 0) then
         this%speed = (this%csf/this%tsf) * value
         this%state = STATE_ACCEL
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_ACCEL)
       if (value > 0) then
         this%accel = (this%csf/this%tsf**2) * value
         this%state = STATE_DECEL
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case (STATE_DECEL)
       if (value > 0) then
         this%decel = (this%csf/this%tsf**2) * value
         this%state = STATE_MOVEREL_DONE
-        status = FYAJL_CONTINUE_PARSING
       else
-        this%errmsg = 'positive value expected'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'positive value expected'
       end if
     case default
-      this%errmsg = 'invalid syntax: floating number not expected here'
-      status = FYAJL_TERMINATE_PARSING
+      message = 'floating number not expected here'
     end select
-  end function double_value
+  end subroutine real_value
 
-  integer function string_value(this, value) result(status)
-    class(path_builder) :: this
+  subroutine string_value(this, value, message)
+    class(path_builder), intent(inout) :: this
     character(*), intent(in) :: value
+    character(:), allocatable, intent(out) :: message
     select case (this%state)
     case (STATE_ACTION)
       select case (value)
       case ('setflag')
         this%state = STATE_SETFLAG1
-        status = FYAJL_CONTINUE_PARSING
       case ('clrflag')
         this%state = STATE_CLRFLAG1
-        status = FYAJL_CONTINUE_PARSING
       case ('dwell')
         this%state = STATE_DWELL_DT
-        status = FYAJL_CONTINUE_PARSING
       case ('moverel')
         this%state = STATE_DR
-        status = FYAJL_CONTINUE_PARSING
       case default
-        this%errmsg = 'invalid action "' // value // '"'
-        status = FYAJL_TERMINATE_PARSING
+        message = 'invalid action "' // value // '"'
       end select
     case default
-      this%errmsg = 'invalid syntax: string not expected here'
-      status = FYAJL_TERMINATE_PARSING
+      message = 'string not expected here'
     end select
-  end function string_value
+  end subroutine string_value
 
   !! The remaining parsing events are not part of the restricted path language.
 
-  integer function start_map(this) result(status)
-    class(path_builder) :: this
-    this%errmsg = 'invalid syntax'
-    status = FYAJL_TERMINATE_PARSING
-  end function start_map
+  subroutine start_object(this, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
+    message = 'invalid toolpath syntax'
+  end subroutine start_object
 
-  integer function end_map(this) result(status)
-    class(path_builder) :: this
-    this%errmsg = 'invalid syntax'
-    status = FYAJL_TERMINATE_PARSING
-  end function end_map
+  subroutine end_object(this, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
+    message = 'invalid toolpath syntax'
+  end subroutine end_object
 
-  integer function map_key(this, value) result(status)
-    class(path_builder) :: this
+  subroutine member_name(this, value, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
     character(*), intent(in) :: value
-    this%errmsg = 'invalid syntax'
-    status = FYAJL_TERMINATE_PARSING
-  end function map_key
+    message = 'invalid toolpath syntax'
+  end subroutine member_name
 
-  integer function null_value(this) result(status)
-    class(path_builder) :: this
-    this%errmsg = 'invalid syntax'
-    status = FYAJL_TERMINATE_PARSING
-  end function null_value
+  subroutine null_value(this, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
+    message = 'invalid toolpath syntax'
+  end subroutine null_value
 
-  integer function logical_value(this, value) result(status)
-    class(path_builder) :: this
+  subroutine logical_value(this, value, message)
+    class(path_builder), intent(inout) :: this
+    character(:), allocatable, intent(out) :: message
     logical, intent(in) :: value
-    this%errmsg = 'invalid syntax'
-    status = FYAJL_TERMINATE_PARSING
-  end function logical_value
+    message = 'invalid toolpath syntax'
+  end subroutine logical_value
 
 end module toolpath_factory

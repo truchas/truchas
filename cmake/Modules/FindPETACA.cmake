@@ -23,32 +23,24 @@
 #
 # ############################################################################ #
 
-if(PETACA_FIND_QUIETLY)
-  set(_FIND_YAJL_ARG QUIET)
+find_library(PETACA_LIBRARY petaca)
+
+# Module files are installed with the library file.
+if(PETACA_LIBRARY)
+  get_filename_component(PETACA_MODULE_DIR ${PETACA_LIBRARY} DIRECTORY)
 endif()
-find_package(YAJL "2.0.4" ${_FIND_YAJL_ARG})
 
-if(YAJL_FOUND)
-  find_library(PETACA_LIBRARY petaca)
+# No version number is currently available
+set(PETACA_VERSION PETACA_VERSION-NOTFOUND)
 
-  # Module files are installed with the library file.
-  if(PETACA_LIBRARY)
-    get_filename_component(PETACA_MODULE_DIR ${PETACA_LIBRARY} DIRECTORY)
-  endif()
-
-  # No version number is currently available
-  set(PETACA_VERSION PETACA_VERSION-NOTFOUND)
-
-  if(PETACA_LIBRARY AND PETACA_MODULE_DIR)
-    set(PETACA_LIBRARIES ${PETACA_LIBRARY} ${YAJL_LIBRARY})
-    set(PETACA_INCLUDE_DIRS ${PETACA_MODULE_DIR})
-    if(NOT TARGET petaca)
-      add_library(petaca UNKNOWN IMPORTED)
-      set_target_properties(petaca PROPERTIES
-          IMPORTED_LOCATION "${PETACA_LIBRARY}"
-          INTERFACE_INCLUDE_DIRECTORIES "${PETACA_INCLUDE_DIRS}"
-          INTERFACE_LINK_LIBRARIES "${YAJL_LIBRARY}")
-    endif()
+if(PETACA_LIBRARY AND PETACA_MODULE_DIR)
+  set(PETACA_LIBRARIES ${PETACA_LIBRARY})
+  set(PETACA_INCLUDE_DIRS ${PETACA_MODULE_DIR})
+  if(NOT TARGET petaca)
+    add_library(petaca UNKNOWN IMPORTED)
+    set_target_properties(petaca PROPERTIES
+        IMPORTED_LOCATION "${PETACA_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${PETACA_INCLUDE_DIRS}")
   endif()
 endif()
 
